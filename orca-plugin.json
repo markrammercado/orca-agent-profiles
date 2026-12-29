@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "agent-profiles",
   "name": "Agent Profiles",
-  "version": "0.3.1",
-  "description": "Agent profiles for Claude Code in Orca: pick which Claude plugins and skills to turn off, and give a profile to a workspace or a bot. It reaches bots, native chats and terminals by writing the profile into the folder's .claude/settings.local.json.",
+  "version": "0.4.0",
+  "description": "Agent profiles for Claude Code in Orca: pick which Claude plugins, skills and MCP servers to turn off, and give a profile to a workspace or a bot. It reaches bots, native chats and terminals by writing the profile into the folder's .claude/settings.local.json.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -31,7 +31,7 @@
       {
         "key": "profiles",
         "title": "Profiles (JSON)",
-        "description": "Edited by the Agent Profiles panel. Object of profile name -> per-agent rules. Claude: {\"claude\": {\"disablePlugins\": [\"plugin-name\" or \"name@source\"], \"disableSkills\": [\"skill\"]}}. A bare plugin name turns off every installed source of it (marketplaces, @synced, @skills-dir); name@source only that one.",
+        "description": "Edited by the Agent Profiles panel. Object of profile name -> per-agent rules. Claude: {\"claude\": {\"disablePlugins\": [\"plugin-name\" or \"name@source\"], \"disableSkills\": [\"skill\"], \"disableMcpServers\": [\"server\"]}}. A bare plugin name turns off every installed source of it (marketplaces, @synced, @skills-dir); name@source only that one. MCP servers are matched by the exact name Claude shows, such as \"claude.ai Example\" or \"plugin:example:server\".",
         "type": "string",
         "multiline": true,
         "default": "{\n  \"Software engineer\": {\n    \"claude\": {\n      \"disablePlugins\": [\"product-management@synced\", \"data@synced\"],\n      \"disableSkills\": []\n    }\n  }\n}"

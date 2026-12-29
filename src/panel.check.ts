@@ -10,7 +10,7 @@ export default defineCheck({
   empty: { settings: { profiles: '{}', workspaceProfiles: '{}' }, results },
   'one profile': {
     settings: {
-      profiles: JSON.stringify({ Engineer: { claude: { disablePlugins: ['product-management', 'data'], disableSkills: ['dataviz', 'pdf'] } } }),
+      profiles: JSON.stringify({ Engineer: { claude: { disablePlugins: ['product-management', 'data'], disableSkills: ['dataviz', 'pdf'], disableMcpServers: ['docs', 'claude.ai Example'] } } }),
       workspaceProfiles: '{"w1":"Engineer"}'
     },
     results

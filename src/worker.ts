@@ -1,17 +1,18 @@
 // Applies agent profiles two ways: writes them into .claude/settings.local.json of mapped bot homes and
 // workspaces (reaches native chats and bots, src/files.ts), and changes terminal launches in folders the file
-// does not cover (agent.launch.before). Answers the panel (src/panel.tsx) with plugins, skills, workspaces, bots.
+// does not cover (agent.launch.before). Answers the panel (src/panel.tsx) with plugins, skills, MCP servers,
+// workspaces and bots.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { readdirSync, readFileSync } from 'node:fs'
 import type { BotRow, FileStatus } from './protocol'
-import { claudeConfigDir, mergeInventory, orcaBotIds, probeClaude, scanPluginSources, type Inventory } from './inventory'
+import { botToolNames, claudeConfigDir, mergeInventory, orcaBotIds, probeClaude, probeMcpServers, scanPluginSources, type Inventory, type McpInventory } from './inventory'
 import { applyFolder, isDir, type Desired, type FileRecord } from './files'
 
 type Rules = Record<string, unknown>
 type Launch = { command: string; env: Record<string, string> }
 // A profile is { "<agent>": <rules for that agent> }; an adapter turns its rules into launch changes and,
 // for agents that read a folder settings file, into that file's entries.
-type Adapter = { launch: (rules: Rules, launch: Launch) => Launch | null; files?: (rules: Rules) => Desired['keys'] }
+type Adapter = { launch: (rules: Rules, launch: Launch, folder?: string) => Launch | null; files?: (rules: Rules, folder?: string) => Desired['keys'] }
 
 const shellQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
@@ -20,6 +21,7 @@ const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string =>
 export const io = {
   pluginSources: () => scanPluginSources([claudeConfigDir(), `${process.env.HOME}/.claude`]),
   probeClaude,
+  probeMcpServers,
   claudeConfigDir,
   botsDir: () => `${process.env.HOME}/.orca/bots`,
   orcaBotIds
@@ -34,18 +36,26 @@ export function expandPlugins(entries: string[], sources: Map<string, Set<string
 const SETTINGS_FLAG = /(^|\s)--settings(?:=|\s+)('[^']*'(?:\\''[^']*')*|[^\s'"]+)/g
 const unquote = (w: string) => (w.startsWith("'") ? w.slice(1, -1).replace(/'\\''/g, "'") : w)
 
-const claudeKeys = (rules: Rules) => ({
-  enabledPlugins: Object.fromEntries(expandPlugins(strings(rules.disablePlugins), io.pluginSources()).map((p) => [p, false])),
-  skillOverrides: Object.fromEntries(strings(rules.disableSkills).map((s) => [s, 'off']))
-})
+/** `folder`: a bot home's own tools (`orca bot tools`) are left out. Orca passes them with --mcp-config, and
+ *  Claude's deny list matches those by name too, so a same-named entry would take the bot's tool away. */
+function claudeKeys(rules: Rules, folder?: string) {
+  const botTools = folder ? botToolNames(folder) : []
+  const denied = [...new Set(strings(rules.disableMcpServers))].filter((s) => s.trim() && !botTools.includes(s))
+  return {
+    enabledPlugins: Object.fromEntries(expandPlugins(strings(rules.disablePlugins), io.pluginSources()).map((p) => [p, false])),
+    skillOverrides: Object.fromEntries(strings(rules.disableSkills).map((s) => [s, 'off'])),
+    // Only when used: profiles without MCP servers write exactly what they did before.
+    ...(denied.length ? { deniedMcpServers: denied.map((serverName) => ({ serverName })) } : {})
+  }
+}
 
 export const adapters: Record<string, Adapter> = {
   claude: {
   // Same keys in both routes: the folder file (project-local layer) and a --settings flag (this session only;
   // CLAUDE_CONFIG_DIR stays Orca's, which carries the account and status hooks).
   files: claudeKeys,
-  launch(rules, launch) {
-    const ours = claudeKeys(rules)
+  launch(rules, launch, folder) {
+    const ours = claudeKeys(rules, folder)
     const found = [...launch.command.matchAll(SETTINGS_FLAG)]
     // The last --settings flag wins and they do not merge, so an existing inline one is merged into ours.
     if (found.length === 1) {
@@ -59,7 +69,8 @@ export const adapters: Record<string, Adapter> = {
       const merged = {
         ...theirs,
         enabledPlugins: { ...theirs.enabledPlugins, ...ours.enabledPlugins },
-        skillOverrides: { ...theirs.skillOverrides, ...ours.skillOverrides }
+        skillOverrides: { ...theirs.skillOverrides, ...ours.skillOverrides },
+        ...(ours.deniedMcpServers ? { deniedMcpServers: [...(Array.isArray(theirs.deniedMcpServers) ? theirs.deniedMcpServers : []), ...ours.deniedMcpServers] } : {})
       }
       const m = found[0]
       const command = launch.command.slice(0, m.index) + `${m[1]}--settings ${shellQuote(JSON.stringify(merged))}` + launch.command.slice(m.index! + m[0].length)
@@ -123,7 +134,7 @@ export function desiredFolders(cfg: Config, workspaces: Ws[]): Map<string, Desir
     if (!isObject(profile)) return // unknown profile: the panel shows it as missing; nothing is written
     const keys: Desired['keys'] = {}
     for (const [agent, adapter] of Object.entries(adapters))
-      if (adapter.files && isObject(profile[agent])) Object.assign(keys, adapter.files(profile[agent]))
+      if (adapter.files && isObject(profile[agent])) Object.assign(keys, adapter.files(profile[agent], folder))
     out.set(folder, { profile: name as string, keys })
   }
   for (const ws of workspaces) if (isLocal(ws)) add(ws.path, cfg.workspaceProfiles[ws.id] ?? cfg.workspaceProfiles[ws.path])
@@ -229,6 +240,29 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { workspaces: workspaces.map((w) => ({ id: w.id, name: w.name, path: w.path })), currentId: ctx?.workspaceId ?? null }
   })
 
+  /** Where Claude is asked: the workspace's folder, so project-level plugins and servers show up; else a neutral one. */
+  async function probeFolder(workspaceId?: string): Promise<string> {
+    const { workspaces } = await orca.host.call('workspace.list')
+    const ws = workspaces.find((w) => w.id === workspaceId)
+    return ws && isLocal(ws) ? ws.path : process.env.TMPDIR || '/tmp'
+  }
+
+  // Apart from `inventory`, because it takes several Claude starts: plugins and skills need not wait for it.
+  let cachedMcp: Promise<McpInventory> | null = null
+  orca.panels.handle('mcpServers', async (input) => {
+    const { rescan, workspaceId } = input ?? {}
+    if (cachedMcp && !rescan) return cachedMcp
+    cachedMcp = (async () => {
+      try {
+        return { servers: await io.probeMcpServers(io.claudeConfigDir(), await probeFolder(workspaceId)) }
+      } catch (err) {
+        orca.log(`claude MCP probe failed: ${String(err)}`)
+        return { servers: [], error: `MCP servers could not be read from Claude: ${String(err)}` }
+      }
+    })()
+    return cachedMcp
+  })
+
   // shortcut: the cache lives in worker memory, so an idle worker restart rescans; keep it in storage if that gets slow.
   let cached: Promise<Inventory> | null = null
   orca.panels.handle('inventory', async (input) => {
@@ -236,10 +270,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (cached && !rescan) return cached
     cached = (async () => {
       const configDir = io.claudeConfigDir()
-      // Run where the workspace is, so project-level plugins show up; elsewhere a neutral folder.
-      const { workspaces } = await orca.host.call('workspace.list')
-      const ws = workspaces.find((w) => w.id === workspaceId)
-      const cwd = ws && isLocal(ws) ? ws.path : process.env.TMPDIR || '/tmp'
+      const cwd = await probeFolder(workspaceId)
       try {
         return mergeInventory(configDir, io.pluginSources(), await io.probeClaude(configDir, cwd))
       } catch (err) {
@@ -290,7 +321,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    const changed = adapter.launch(rules as Rules, { command: event.command, env: event.env })
+    const changed = adapter.launch(rules as Rules, { command: event.command, env: event.env }, ws.path)
     if (!changed) {
       orca.log(`profile "${name}" not applied to ${event.agent} in ${ws.path}: command shape not supported`)
       return undefined

@@ -20,6 +20,7 @@ declare module 'node:child_process' {
     opts: { cwd?: string; env?: Record<string, string | undefined>; stdio?: unknown[] }
   ): {
     stdout: { on(ev: 'data', cb: (chunk: unknown) => void): void }
+    stdin: { write(data: string): void; on(ev: 'error', cb: (err: unknown) => void): void } | null
     on(ev: 'error' | 'close', cb: (arg: unknown) => void): void
     kill(signal?: string): void
   }

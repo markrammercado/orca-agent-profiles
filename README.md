@@ -1,6 +1,6 @@
 # Agent Profiles for Orca
 
-An [Orca](https://github.com/stablyai/orca) plugin that gives Claude Code **profiles**: named sets of Claude plugins and skills to turn **off**. You give a profile to a workspace or a bot. Every Claude session started in that folder then loads only what the profile leaves on: bot chats, Orca's native chats, terminal agents and resumed chats.
+An [Orca](https://github.com/stablyai/orca) plugin that gives Claude Code **profiles**: named sets of Claude plugins, skills and MCP servers to turn **off**. You give a profile to a workspace or a bot. Every Claude session started in that folder then loads only what the profile leaves on: bot chats, Orca's native chats, terminal agents and resumed chats.
 
 Why: with hundreds of installed skills, an agent sees all of them, and some contradict each other. A "Frontend" profile can hide data-science and product skills from a frontend worktree. A "Writing" profile can hide coding plugins from a bot that drafts texts.
 
@@ -32,7 +32,10 @@ The plugin runs code, so the first run stops with `approval_required` (exit code
 Programs it runs on your machine:
 
 - `claude -p ... ok` with hooks and MCP servers off, stopped at its first (`init`) event, to read which skills Claude loads. This happens when the panel first opens and on **Rescan installed**. It may still send one small request to the model before it is stopped.
+- `claude -p` again, about four short starts, to list the MCP servers. No prompt is sent, so there is no model request. Your own servers and your plugins' servers start for a few seconds, as in any new chat; servers from a project's `.mcp.json` are listed from that file and **not** started.
 - `orca bot list --json`, to tell which bot folders still belong to a bot.
+
+The plugin keeps, stores and shows only the names and kinds of MCP servers. Claude's answer and the files it reads names from (`.mcp.json`, a bot's `.orca/bot-tools.json`) can also hold addresses, headers or keys; those are dropped right away and never logged.
 
 Nothing is sent anywhere else.
 
@@ -43,7 +46,11 @@ Open **Agent Profiles** in Orca's right sidebar (bot icon).
 1. **Profiles** (bottom card): type a name and press **Create**, then pick it under **Edit profile**.
    - **Claude plugins turned off**: click a row to turn that plugin off, and click again to turn it on. A ✓ in the **Off** column and the count in the title show what is off. A plugin is turned off in every source it is installed from (marketplaces, claude.ai `@synced`, `@skills-dir`).
    - **Skills turned off**: filter, then click skills the same way.
-   - **Rescan installed** reads both lists again after you install or remove something. The trash icon deletes a profile (it asks first) and removes it from every workspace and bot.
+   - **MCP servers turned off**: click servers the same way, or filter by name or kind. The **Kind** column says where a server comes from: `user`, `local` (your own, this folder only), `project` (`.mcp.json`), `plugin` or `claude.ai` (connectors).
+     - Servers of a plugin that the profile turns off show ✓ and "off with plugin …". The plugin's row controls them.
+     - `(duplicate)` marks a second copy of a server, for example a connector that a plugin brings too. Claude hides it until the other copy is off, so turn off both.
+     - `not found here` marks a server in the profile that this scan did not see.
+   - **Rescan installed** reads all lists again after you install or remove something. The trash icon deletes a profile (it asks first) and removes it from every workspace and bot.
 2. **This workspace**: give the focused workspace a profile, or **No profile**.
 3. **Workspaces with a profile**: every workspace mapping. Remove one with ×, or assign a profile to another workspace.
 4. **Bots**: the bots Orca has, with the end of their folder path. Pick a profile per bot. If Orca cannot be asked for its bots, every folder in `~/.orca/bots` is shown with a warning, and bots with the same name are marked.
@@ -54,13 +61,28 @@ Everything is stored in the plugin's settings (Orca Settings → Plugins → Age
 
 ## How a profile reaches Claude
 
-- **Folder file.** For each mapped bot home and local workspace, the plugin merges `enabledPlugins` (`"<plugin>@<source>": false`) and `skillOverrides` (`"<skill>": "off"`) into `<folder>/.claude/settings.local.json`.
+- **Folder file.** For each mapped bot home and local workspace, the plugin merges `enabledPlugins` (`"<plugin>@<source>": false`) and `skillOverrides` (`"<skill>": "off"`) into `<folder>/.claude/settings.local.json`. For MCP servers it adds `{"serverName": "<name>"}` entries to the `deniedMcpServers` list there.
   - It keeps every other key and entry. It records what it wrote, including any value it replaced, and takes back only that when the mapping is removed or the profile changes.
   - It deletes the file only if it created the file and nothing else is left in it.
   - In a Git checkout or worktree it adds `.claude/settings.local.json` to `.git/info/exclude`, so `git status` stays clean.
   - Orca starts Claude with `--setting-sources=user,project,local`, so every Claude launch in that folder reads the file.
 - **New worktrees.** When Orca creates a worktree and the project's other mapped workspaces all use one profile, the new worktree is mapped to it and gets the file.
 - **Terminal flag.** If a terminal launch is in a mapped workspace whose file could not be written, the profile is passed as a `--settings` flag instead. It is never applied twice.
+
+### MCP servers: what can be turned off
+
+Checked with Claude Code 2.1.358 and Orca's launch flags, by comparing the servers and tools Claude loads with and without the entry.
+
+| Server | Turned off by the profile |
+| --- | --- |
+| Your own (`user` and `local` scope) | Yes |
+| Project (`.mcp.json`) | Yes |
+| From a Claude plugin (`plugin:<plugin>:<server>`) | Yes, one by one or with the plugin |
+| claude.ai connectors (`claude.ai <name>`) | Yes, one by one |
+| A bot's own tools (`orca bot tools add`) | No, on purpose (see below) |
+| Tools built into Claude Code or its host | No, they are not listed |
+
+**Bots.** Orca keeps a bot's own tools apart and passes them to Claude at launch, on top of everything the bot gets from your Claude setup. The profile turns off servers from your setup only. **The bot's own tools win**: if one has the same name as a server in the profile, the plugin leaves that name out of the bot's file. The plugin never changes Orca's bot configuration. After you add a tool with such a name to a bot, open the panel once so its file is updated.
 
 ### Example: a frontend worktree
 
@@ -73,7 +95,10 @@ Everything is stored in the plugin's settings (Orca Settings → Plugins → Age
 
 - **A profile belongs to a folder, not to a chat.** All chats in a workspace or bot share it. Choosing a profile per native chat needs a launch hook for native chats in Orca: https://github.com/stablyai/orca/issues/43729
 - **Running chats keep what they started with.** A new or resumed chat reads the profile as it is then.
-- **Profiles only turn things off.** A plugin or skill installed later is on until you add it to the profile. A plugin picked by name covers sources added later, after the next sync (opening the panel, changing settings, or a worker restart).
+- **Profiles only turn things off.** A plugin, skill or MCP server installed later is on until you add it to the profile. A plugin picked by name covers sources added later, after the next sync (opening the panel, changing settings, or a worker restart).
+- **MCP servers are matched by name.** A renamed server is on again, and a different server with the same name is off too. This is a way to keep an agent focused, not a security control.
+- The MCP list is read for the focused workspace's folder. `local` and `project` servers of other folders are not in it, and a `local` server the profile already turns off in that folder shows as `not found here`. If a `.mcp.json` is not valid JSON, all project-level settings are left out of the scan.
+- MCP servers set up in Orca itself (`orca mcp list`) are not listed as such. One with the same name as a server in the profile may be off too.
 - Not checked:
   - A workspace that is a subfolder of a Git repository (Claude may look for `.claude/` at the repository root).
   - A worktree where `.claude/settings.local.json` is tracked in Git (the plugin would change a tracked file).
@@ -93,4 +118,4 @@ orca plugin dev request . files                       # call a worker handler
 scripts/probe-claude.sh --settings '<json>'           # count the plugins and skills Claude loads
 ```
 
-Code: `src/worker.ts` (hooks, sync, adapters), `src/files.ts` (the settings-file merge), `src/inventory.ts` (installed plugins and skills, the bot list), `src/panel.tsx` (the panel).
+Code: `src/worker.ts` (hooks, sync, adapters), `src/files.ts` (the settings-file merge), `src/inventory.ts` (installed plugins, skills and MCP servers, the bot list), `src/panel.tsx` (the panel).

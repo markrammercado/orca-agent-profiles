@@ -3,11 +3,13 @@
 // which the agent.launch.before hook cannot reach. Only entries this plugin wrote are ever removed.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 
-/** Keys and entries the plugin wrote into one folder's file; `prev` keeps a value it replaced. */
-export type Owned = { own: string[]; prev: Record<string, unknown>; createdKey: boolean }
+/** Keys and entries the plugin wrote into one folder's file; `prev` keeps a value it replaced. `list`: the key
+ *  holds an array and `own` are the JSON texts of the items the plugin added. */
+export type Owned = { own: string[]; prev: Record<string, unknown>; createdKey: boolean; list?: true }
 export type FileRecord = { profile: string; createdFile: boolean; keys: Record<string, Owned> }
-/** What a profile wants in a folder's file: top-level key -> entries (for Claude: enabledPlugins, skillOverrides). */
-export type Desired = { profile: string; keys: Record<string, Record<string, unknown>> }
+/** What a profile wants in a folder's file: top-level key -> entries (for Claude: enabledPlugins, skillOverrides)
+ *  or, for a key that holds an array, its items (deniedMcpServers). */
+export type Desired = { profile: string; keys: Record<string, Record<string, unknown> | unknown[]> }
 
 export const settingsFile = (folder: string) => `${folder}/.claude/settings.local.json`
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -33,11 +35,25 @@ export function applyFolder(folder: string, record: FileRecord | undefined, desi
       return { record, error: `${path} is not readable JSON, left alone: ${err instanceof Error ? err.message : String(err)}` }
     }
   }
-  for (const key of new Set([...Object.keys(record?.keys ?? {}), ...Object.keys(desired?.keys ?? {})]))
-    if (key in obj && !isObject(obj[key])) return { record, error: `${path}: "${key}" is not an object, left alone` }
+  for (const key of new Set([...Object.keys(record?.keys ?? {}), ...Object.keys(desired?.keys ?? {})])) {
+    const list = record?.keys[key]?.list || Array.isArray(desired?.keys[key])
+    if (key in obj && !(list ? Array.isArray(obj[key]) : isObject(obj[key])))
+      return { record, error: `${path}: "${key}" is not ${list ? 'a list' : 'an object'}, left alone` }
+  }
 
   // 1. Take back what the plugin wrote last time (restoring values it replaced).
   for (const [key, owned] of Object.entries(record?.keys ?? {})) {
+    if (owned.list) {
+      const items = [...((obj[key] as unknown[]) ?? [])]
+      for (const id of owned.own) {
+        // The last match: an equal item the owner added earlier in the list stays.
+        const at = items.map((x) => JSON.stringify(x)).lastIndexOf(id)
+        if (at >= 0) items.splice(at, 1)
+      }
+      if (items.length === 0 && (owned.createdKey || !(key in obj))) delete obj[key]
+      else obj[key] = items
+      continue
+    }
     const entries = { ...((obj[key] as Record<string, unknown>) ?? {}) }
     for (const id of owned.own) {
       if (id in owned.prev) entries[id] = owned.prev[id]
@@ -51,6 +67,15 @@ export function applyFolder(folder: string, record: FileRecord | undefined, desi
   if (desired) {
     next = { profile: desired.profile, createdFile: !existed || !!record?.createdFile, keys: {} }
     for (const [key, want] of Object.entries(desired.keys)) {
+      if (Array.isArray(want)) {
+        const items = (obj[key] as unknown[]) ?? []
+        const has = new Set(items.map((x) => JSON.stringify(x)))
+        const add = want.filter((x) => !has.has(JSON.stringify(x))) // the owner's own entry already does it
+        if (!add.length) continue
+        next.keys[key] = { own: add.map((x) => JSON.stringify(x)), prev: {}, createdKey: !(key in obj), list: true }
+        obj[key] = [...items, ...add]
+        continue
+      }
       const ids = Object.keys(want)
       if (!ids.length) continue
       const entries = { ...((obj[key] as Record<string, unknown>) ?? {}) }

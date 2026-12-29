@@ -9,6 +9,14 @@ const inventory = {
   ],
   skills: ['dataviz', 'superpowers:brainstorming']
 }
+const mcpServers = {
+  servers: [
+    { name: 'claude.ai Docs', kind: 'claude.ai' },
+    { name: 'mine', kind: 'user' },
+    { name: 'plugin:data:warehouse', kind: 'plugin' },
+    { name: 'plugin:superpowers:docs', kind: 'plugin', duplicate: true }
+  ]
+}
 const ws = [
   { id: 'w1', name: 'Here', path: '/p/here' },
   { id: 'w2', name: 'Bot home', path: '/p/bot' },
@@ -21,6 +29,7 @@ const host = (settings: Record<string, string>) =>
     settings,
     requests: {
       inventory: () => inventory,
+      mcpServers: () => mcpServers,
       workspaces: () => ({ workspaces: ws, currentId: 'w1' }),
       bots: () => [
         { folder: '/b/helper', name: 'Helper Bot', live: true },
@@ -148,6 +157,7 @@ test('same-name live bots are marked; profile files show the bot name and the en
     settings: { profiles: '{"A":{}}', workspaceProfiles: '{}', botProfiles: '{}' },
     requests: {
       inventory: () => inventory,
+      mcpServers: () => mcpServers,
       workspaces: () => ({ workspaces: ws, currentId: 'w1' }),
       bots: () => [
         { folder: '/b/twin', name: 'Twin', live: null },
@@ -167,5 +177,40 @@ test('same-name live bots are marked; profile files show the bot name and the en
 test('a bot home mapped as a workspace shows that profile in the Bots card', async () => {
   const view = await mount(panel, { host: host({ profiles: '{"X":{}}', workspaceProfiles: '{"w3":"X"}', botProfiles: '{}' }) })
   assert.ok(view.find({ text: 'b/helper-bot-2 · workspace profile: X' }))
+  await view.unmount()
+})
+
+test('MCP servers toggle with plain clicks; servers of an off plugin show as off through it', async () => {
+  // A profile from before MCP support: no disableMcpServers key.
+  const h = host({ profiles: JSON.stringify({ Old: { claude: { disablePlugins: ['data@synced'], disableSkills: [] } } }), workspaceProfiles: '{}' })
+  const view = await mount(panel, { host: h })
+  const table = { label: 'MCP servers' }
+  const kinds = () => Object.fromEntries((view.find(table)!.props.rows as any[]).map((r) => [r.key, r.cells.kind]))
+  await view.toggle({ type: 'Collapsible', label: /MCP servers turned off \(1\)/ })
+  assert.deepEqual(offCells(view, 'MCP servers'), ['plugin:data:warehouse'])
+  assert.equal(kinds()['plugin:data:warehouse'], 'plugin, off with plugin data')
+  assert.equal(kinds()['plugin:superpowers:docs'], 'plugin (duplicate)')
+  await view.selectRows(table, ['plugin:data:warehouse']) // off through the plugin: nothing to toggle
+  assert.equal(stored(h, 'profiles').Old.claude.disableMcpServers, undefined)
+
+  await view.selectRows(table, ['claude.ai Docs'])
+  await view.selectRows(table, ['mine'])
+  assert.deepEqual(stored(h, 'profiles').Old.claude, { disablePlugins: ['data@synced'], disableSkills: [], disableMcpServers: ['claude.ai Docs', 'mine'] })
+  assert.ok(view.find({ type: 'Collapsible', label: /MCP servers turned off \(3\)/ }))
+  await view.selectRows(table, ['mine'])
+  assert.deepEqual(stored(h, 'profiles').Old.claude.disableMcpServers, ['claude.ai Docs'])
+
+  await view.type({ label: 'Filter MCP servers' }, 'plugin')
+  assert.deepEqual(view.rowsOf(table), ['plugin:data:warehouse', 'plugin:superpowers:docs'])
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('an MCP server of the profile that is not found here can still be turned on again', async () => {
+  const h = host({ profiles: JSON.stringify({ A: { claude: { disableMcpServers: ['elsewhere'] } } }), workspaceProfiles: '{}' })
+  const view = await mount(panel, { host: h })
+  await view.toggle({ type: 'Collapsible', label: /MCP servers turned off \(1\)/ })
+  await view.selectRows({ label: 'MCP servers' }, ['elsewhere'])
+  assert.deepEqual(stored(h, 'profiles').A.claude.disableMcpServers, [])
   await view.unmount()
 })

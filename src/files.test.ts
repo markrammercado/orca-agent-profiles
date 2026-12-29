@@ -3,6 +3,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { applyFolder, settingsFile } from './files'
+import { probeMcpServers } from './inventory'
 import * as main from './worker'
 
 main.io.pluginSources = () => new Map([['superpowers', new Set(['superpowers@claude-plugins-official', 'superpowers@synced'])]])
@@ -157,6 +158,93 @@ test('worker writes bot and workspace files, skips the terminal flag there, maps
     await worker.request('files')
     assert.equal(existsSync(settingsFile(`${dir}/bots/helper`)), false)
     await worker.deactivate()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a list key: adds only missing items after the owner\'s, and takes back exactly those', () => {
+  const dir = tmp()
+  try {
+    mkdirSync(`${dir}/.claude`)
+    const text = JSON.stringify({ deniedMcpServers: [{ serverName: 'mine' }, { serverUrl: 'https://example.com/*' }] }, null, 2) + '\n'
+    writeFileSync(settingsFile(dir), text)
+    const deny = (...names: string[]) => ({ profile: 'A', keys: { deniedMcpServers: names.map((serverName) => ({ serverName })) } })
+    const r = applyFolder(dir, undefined, deny('mine', 'docs', 'claude.ai Example'))
+    assert.deepEqual(readJson(settingsFile(dir)).deniedMcpServers, [{ serverName: 'mine' }, { serverUrl: 'https://example.com/*' }, { serverName: 'docs' }, { serverName: 'claude.ai Example' }])
+    // The record goes through JSON settings; a second sync changes nothing.
+    const stored = JSON.parse(JSON.stringify(r.record))
+    assert.deepEqual(applyFolder(dir, stored, deny('mine', 'docs', 'claude.ai Example')).record, r.record)
+    const r2 = applyFolder(dir, stored, deny('docs'))
+    assert.deepEqual(readJson(settingsFile(dir)).deniedMcpServers.length, 3)
+    // The owner adds an entry meanwhile: it stays.
+    const now = readJson(settingsFile(dir))
+    writeFileSync(settingsFile(dir), JSON.stringify({ deniedMcpServers: [...now.deniedMcpServers, { serverName: 'later' }] }))
+    applyFolder(dir, r2.record, undefined)
+    assert.deepEqual(readJson(settingsFile(dir)).deniedMcpServers, [{ serverName: 'mine' }, { serverUrl: 'https://example.com/*' }, { serverName: 'later' }])
+
+    writeFileSync(settingsFile(dir), text)
+    applyFolder(dir, applyFolder(dir, undefined, deny('docs')).record, undefined)
+    assert.equal(readFileSync(settingsFile(dir), 'utf8'), text)
+    writeFileSync(settingsFile(dir), '{"deniedMcpServers":{}}')
+    assert.ok(applyFolder(dir, undefined, deny('docs')).error?.includes('not a list'))
+    assert.equal(readFileSync(settingsFile(dir), 'utf8'), '{"deniedMcpServers":{}}')
+    // A file the plugin created goes away again.
+    rmSync(`${dir}/.claude`, { recursive: true })
+    applyFolder(dir, applyFolder(dir, undefined, deny('docs')).record, undefined)
+    assert.equal(existsSync(settingsFile(dir)), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("a bot's own tools are never denied, in its file or in a terminal launch there", () => {
+  const dir = tmp()
+  try {
+    mkdirSync(`${dir}/.orca`)
+    writeFileSync(`${dir}/.orca/bot-tools.json`, JSON.stringify({ servers: [{ name: 'docs', url: 'https://example.com' }, null] }))
+    const rules = { disableMcpServers: ['docs', 'search'] }
+    assert.deepEqual(main.adapters.claude.files!(rules, dir).deniedMcpServers, [{ serverName: 'search' }])
+    assert.deepEqual(main.adapters.claude.files!(rules, `${dir}/other`).deniedMcpServers, [{ serverName: 'docs' }, { serverName: 'search' }])
+    assert.ok(!main.adapters.claude.launch(rules, { command: 'claude', env: {} }, dir)!.command.includes('docs'))
+    // No MCP servers in the profile: the file gets no such key, as before.
+    assert.deepEqual(Object.keys(main.adapters.claude.files!({ disableSkills: ['x'] }, dir)), ['enabledPlugins', 'skillOverrides'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('MCP scan: project servers are never started, hidden duplicates and local servers are found', async () => {
+  const dir = tmp()
+  try {
+    mkdirSync(`${dir}/repo`)
+    writeFileSync(`${dir}/.mcp.json`, '{"mcpServers":{"above":{}}}')
+    writeFileSync(`${dir}/repo/.mcp.json`, '{"mcpServers":{"proj":{"command":"x","env":{"KEY":"secret"}}}}')
+    // A stand-in Claude: `copy` shows only once `claude.ai Docs` is denied.
+    const calls: { sources: string; settings: any }[] = []
+    const status = async (_c: string, _d: string, sources: string, settings: any) => {
+      calls.push({ sources, settings })
+      const denied = new Set(settings.deniedMcpServers.map((d: any) => d.serverName))
+      const all = [{ name: 'claude.ai Docs', scope: 'claudeai' }, { name: 'mine', scope: 'user' }]
+      if (denied.has('claude.ai Docs')) all.push({ name: 'plugin:tools:docs', scope: 'dynamic' })
+      if (sources.includes('local')) all.push({ name: 'here', scope: 'local' })
+      return all.filter((s) => !denied.has(s.name))
+    }
+    const found = await probeMcpServers('/cfg', `${dir}/repo`, status)
+    assert.deepEqual(found, [
+      { name: 'above', kind: 'project' },
+      { name: 'claude.ai Docs', kind: 'claude.ai' },
+      { name: 'here', kind: 'local' },
+      { name: 'mine', kind: 'user' },
+      { name: 'plugin:tools:docs', kind: 'plugin', duplicate: true },
+      { name: 'proj', kind: 'project' }
+    ])
+    assert.ok(calls.every((c) => c.settings.disabledMcpjsonServers.includes('proj') && c.settings.disabledMcpjsonServers.includes('above')))
+    // A .mcp.json that does not parse cannot be held back by name: the project layer is left out.
+    calls.length = 0
+    writeFileSync(`${dir}/repo/.mcp.json`, '{oops')
+    await probeMcpServers('/cfg', `${dir}/repo`, status)
+    assert.ok(calls.length > 0 && calls.every((c) => !c.sources.includes('project')))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

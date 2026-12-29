@@ -100,6 +100,27 @@ test('an existing inline --settings is merged, since the last flag wins', () => 
   assert.equal(eq?.command, `claude --settings '{"a":1,"enabledPlugins":{},"skillOverrides":{"s":"off"}}'`)
 })
 
+test('MCP servers: added to the flag only when used, joined with an existing deny list, and read apart from the inventory', async () => {
+  const rules = { disableMcpServers: ['claude.ai Example', 'docs', 'docs', ' '] }
+  assert.equal(
+    main.adapters.claude.launch(rules, { command: `claude --settings '{"deniedMcpServers":[{"serverName":"mine"}]}'`, env: {} })?.command,
+    `claude --settings '{"deniedMcpServers":[{"serverName":"mine"},{"serverName":"claude.ai Example"},{"serverName":"docs"}],"enabledPlugins":{},"skillOverrides":{}}'`
+  )
+  const worker = await mount({})
+  let scans = 0
+  main.io.probeMcpServers = async () => (scans++, [{ name: 'docs', kind: 'user' }])
+  assert.deepEqual(await worker.request('mcpServers', {}), { servers: [{ name: 'docs', kind: 'user' }] })
+  await worker.request('mcpServers', {})
+  assert.equal(scans, 1)
+  main.io.probeMcpServers = async () => {
+    throw new Error('no claude')
+  }
+  const failed = (await worker.request('mcpServers', { rescan: true })) as any
+  assert.deepEqual(failed.servers, [])
+  assert.ok(failed.error.includes('no claude'))
+  await worker.deactivate()
+})
+
 test('inventory lists every source and skips @builtin', async () => {
   main.io.probeClaude = async () => ({ plugins: ['superpowers@synced', 'ponytail@ponytail', 'cc-plugin-verbs@builtin'], skills: ['b', 'a', 'a'] })
   main.io.claudeConfigDir = () => '/cfg'

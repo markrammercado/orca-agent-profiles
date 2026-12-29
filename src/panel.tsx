@@ -1,4 +1,4 @@
-// Sidebar panel: create, edit and delete profiles, pick the Claude plugins and skills they turn off,
+// Sidebar panel: create, edit and delete profiles, pick the Claude plugins, skills and MCP servers they turn off,
 // assign profiles to workspaces and bots, and show the profile files the worker wrote.
 // Storage stays the plugin's JSON settings, which the worker reads.
 import {
@@ -25,9 +25,9 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { BotRow, FileStatus, Inventory, WorkspaceRow } from './protocol'
+import type { BotRow, FileStatus, Inventory, McpInventory, WorkspaceRow } from './protocol'
 
-type ClaudeRules = { disablePlugins?: string[]; disableSkills?: string[] }
+type ClaudeRules = { disablePlugins?: string[]; disableSkills?: string[]; disableMcpServers?: string[] }
 type Profiles = Record<string, Record<string, unknown> & { claude?: ClaudeRules }>
 type Mapping = Record<string, string>
 
@@ -39,12 +39,15 @@ const files = atom<FileStatus[]>([])
 const settingsError = atom<string | null>(null)
 const inventory = atom<Inventory | null>(null)
 const scanning = atom(false)
+const mcp = atom<McpInventory | null>(null)
+const scanningMcp = atom(false)
 const scanError = atom<string | null>(null)
 const workspaces = atom<WorkspaceRow[]>([])
 const currentId = atom<string | null>(null)
 const editing = atom('editing', '', { persist: 'plugin' })
 const newName = atom('newName', '')
 const skillFilter = atom('skillFilter', '')
+const mcpFilter = atom('mcpFilter', '')
 const assignWs = atom('assignWs', '')
 const assignProfile = atom('assignProfile', '')
 const confirmDelete = atom<string | null>(null)
@@ -89,6 +92,17 @@ async function scan(rescan: boolean): Promise<void> {
     set(scanError, String(err instanceof Error ? err.message : err))
   } finally {
     set(scanning, false)
+  }
+}
+
+async function scanMcp(rescan: boolean): Promise<void> {
+  set(scanningMcp, true)
+  try {
+    set(mcp, await plugin.request('mcpServers', { rescan, workspaceId: read(currentId) ?? undefined }, { timeoutMs: 120000 }))
+  } catch (err) {
+    set(mcp, { servers: read(mcp)?.servers ?? [], error: String(err instanceof Error ? err.message : err) })
+  } finally {
+    set(scanningMcp, false)
   }
 }
 
@@ -149,7 +163,7 @@ export function setup(ctx: PanelContext): void {
   void loadSettings()
   void plugin.request('bots').then((b) => set(bots, b))
   void plugin.request('files').then((f) => set(files, f))
-  void loadWorkspaces().then(() => scan(false))
+  void loadWorkspaces().then(() => Promise.all([scan(false), scanMcp(false)]))
 }
 
 function currentWorkspace(names: string[]) {
@@ -190,6 +204,25 @@ function profileEditor(name: string) {
     key: p.name,
     cells: { off: offNames.has(p.name), plugin: p.name, sources: p.sources.map((s) => s.split('@')[1] ?? s).join(', ') }
   }))
+
+  // A plugin's servers (plugin:<plugin>:<server>) go with it when every source of it is off.
+  const viaPlugin = (server: string) => {
+    const p = server.startsWith('plugin:') ? server.split(':')[1] : ''
+    if (!p) return undefined
+    const sources = installed.find((x) => x.name === p)?.sources ?? []
+    return offPlugins.includes(p) || (sources.length > 0 && sources.every((s) => offPlugins.includes(s))) ? p : undefined
+  }
+  const offMcp = rules.disableMcpServers ?? []
+  const servers = read(mcp)?.servers ?? []
+  const mcpRows = [
+    ...servers,
+    ...offMcp.filter((n) => !servers.some((s) => s.name === n)).map((n) => ({ name: n, kind: 'not found here', duplicate: false }))
+  ].map((s) => {
+    const p = viaPlugin(s.name)
+    const kind = `${s.kind}${s.duplicate ? ' (duplicate)' : ''}${p ? `, off with plugin ${p}` : ''}`
+    return { key: s.name, cells: { off: !!p || offMcp.includes(s.name), server: s.name, kind } }
+  })
+  const mcpQuery = read(mcpFilter).trim().toLowerCase()
 
   const filter = read(skillFilter).trim().toLowerCase()
   const allSkills = [...new Set([...(inv?.skills ?? []), ...offSkills])].sort()
@@ -244,6 +277,32 @@ function profileEditor(name: string) {
           }
         />
       </Collapsible>
+      <Collapsible title={`MCP servers turned off (${mcpRows.filter((r) => r.cells.off).length})`}>
+        <Text muted size="xs">A duplicate is a second copy of a server: Claude loads it only when the other copy is off, so turn off both. Servers of a plugin that is off are off with it.</Text>
+        <Input label="Filter MCP servers" type="search" value={read(mcpFilter)} onChange={(v) => set(mcpFilter, v)} />
+        <Table
+          label="MCP servers"
+          columns={[
+            { key: 'off', label: 'Off', width: 'xs' },
+            { key: 'server', label: 'Server' },
+            { key: 'kind', label: 'Kind' }
+          ]}
+          rows={mcpRows.filter((r) => !mcpQuery || `${r.key} ${r.cells.kind}`.toLowerCase().includes(mcpQuery))}
+          {...TOGGLE_ROWS}
+          loading={read(scanningMcp) && !read(mcp)}
+          emptyText={servers.length === 0 ? 'No MCP servers found.' : 'No MCP server matches.'}
+          maxHeight="md"
+          onSelectionChange={({ keys }) =>
+            // Off only through its plugin: nothing to toggle here, the plugin's row does it.
+            keys[0] &&
+            (offMcp.includes(keys[0]) || !viaPlugin(keys[0])) &&
+            updateClaude(name, (r) => {
+              const old = r.disableMcpServers ?? []
+              return { ...r, disableMcpServers: old.includes(keys[0]) ? old.filter((s) => s !== keys[0]) : [...old, keys[0]] }
+            })
+          }
+        />
+      </Collapsible>
     </Stack>
   )
 }
@@ -281,12 +340,13 @@ function profilesCard(names: string[]) {
       </Row>
       {current ? profileEditor(current) : null}
       <Row gap="sm" align="center">
-        <Button size="sm" variant="outline" icon="refresh" disabled={read(scanning)} onPress={() => scan(true)}>
+        <Button size="sm" variant="outline" icon="refresh" disabled={read(scanning) || read(scanningMcp)} onPress={() => Promise.all([scan(true), scanMcp(true)])}>
           Rescan installed
         </Button>
-        {read(scanning) ? <Spinner label="Reading Claude's plugins and skills" labelHidden /> : null}
+        {read(scanning) || read(scanningMcp) ? <Spinner label="Reading Claude's plugins, skills and MCP servers" labelHidden /> : null}
       </Row>
       {read(inventory)?.error ? <Callout tone="warning">{read(inventory)!.error}</Callout> : null}
+      {read(mcp)?.error ? <Callout tone="warning">{read(mcp)!.error}</Callout> : null}
       {read(scanError) ? <Callout tone="danger">{read(scanError)}</Callout> : null}
     </Card>
   )
@@ -359,7 +419,7 @@ function botsCard(names: string[]) {
     ...(m[folder] && !names.includes(m[folder]) ? [{ value: m[folder], label: `${m[folder]} (missing)` }] : [])
   ]
   return (
-    <Card title="Bots" description="A bot's profile is written into its home folder, so every chat with it uses it.">
+    <Card title="Bots" description="A bot's profile is written into its home folder, so every chat with it uses it. A bot's own tools (orca bot tools) stay on, even when the profile turns off a server with the same name.">
       {unknown ? (
         <Callout tone="warning">Orca could not be asked which bots exist (`orca bot list`), so every bot folder is shown. Check the folder name.</Callout>
       ) : null}
