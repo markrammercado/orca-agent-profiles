@@ -1,0 +1,74 @@
+{
+  "manifestVersion": 2,
+  "id": "agent-profiles",
+  "name": "Agent Profiles",
+  "version": "0.3.1",
+  "description": "Agent profiles for Claude Code in Orca: pick which Claude plugins and skills to turn off, and give a profile to a workspace or a bot. It reaches bots, native chats and terminals by writing the profile into the folder's .claude/settings.local.json.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    }
+  ],
+  "contributes": {
+    "hooks": [
+      {
+        "event": "agent.launch.before"
+      },
+      {
+        "event": "workspace.create.after"
+      }
+    ],
+    "settings": [
+      {
+        "key": "profiles",
+        "title": "Profiles (JSON)",
+        "description": "Edited by the Agent Profiles panel. Object of profile name -> per-agent rules. Claude: {\"claude\": {\"disablePlugins\": [\"plugin-name\" or \"name@source\"], \"disableSkills\": [\"skill\"]}}. A bare plugin name turns off every installed source of it (marketplaces, @synced, @skills-dir); name@source only that one.",
+        "type": "string",
+        "multiline": true,
+        "default": "{\n  \"Software engineer\": {\n    \"claude\": {\n      \"disablePlugins\": [\"product-management@synced\", \"data@synced\"],\n      \"disableSkills\": []\n    }\n  }\n}"
+      },
+      {
+        "key": "workspaceProfiles",
+        "title": "Workspace -> profile (JSON)",
+        "description": "Object of workspace id or absolute workspace path -> profile name. Written into the workspace's .claude/settings.local.json (all Claude launches there) and applied to terminal launches the file does not cover. New worktrees of a project whose workspaces share one profile get it too.",
+        "type": "string",
+        "multiline": true,
+        "default": "{}"
+      },
+      {
+        "key": "botProfiles",
+        "title": "Bot -> profile (JSON)",
+        "description": "Object of bot home folder (absolute path, e.g. ~/.orca/bots/<folder> expanded) -> profile name. Written into that folder's .claude/settings.local.json, which every chat with the bot reads.",
+        "type": "string",
+        "multiline": true,
+        "default": "{}"
+      },
+      {
+        "key": "managedFiles",
+        "title": "Profile files written (JSON, kept by the plugin)",
+        "description": "Written by the plugin, do not edit: for each folder, the profile and exactly which keys and entries it added to .claude/settings.local.json (and values it replaced), so it can take back only those.",
+        "type": "string",
+        "multiline": true,
+        "default": "{}"
+      }
+    ],
+    "panels": [
+      {
+        "id": "profiles",
+        "title": "Agent Profiles",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  }
+}
