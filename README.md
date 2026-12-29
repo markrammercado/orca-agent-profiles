@@ -2,12 +2,12 @@
 
 An [Orca](https://github.com/stablyai/orca) plugin that gives Claude Code **profiles**: named sets of Claude plugins, skills and MCP servers to turn **off**. You give a profile to a workspace or a bot. Every Claude session started in that folder then loads only what the profile leaves on: bot chats, Orca's native chats, terminal agents and resumed chats.
 
-Why: with hundreds of installed skills, an agent sees all of them, and some contradict each other. A "Frontend" profile can hide data-science and product skills from a frontend worktree. A "Writing" profile can hide coding plugins from a bot that drafts texts.
+Why: with hundreds of installed skills, an agent sees all of them, and some contradict each other. Every connected MCP server adds its tools on top. A "Frontend" profile can hide data-science and product skills, and a data warehouse MCP server, from a frontend worktree. A "Writing" profile can hide coding plugins from a bot that drafts texts.
 
 ## Requirements
 
-- Orca with plugin support. The manifest asks for `>=1.4.248`; tested with Orca 1.4.324 on macOS.
-- Claude Code (tested with 2.1.340 and 2.1.358). Only Claude is supported for now. Each agent has its own adapter in `src/worker.ts`, so others can be added.
+- Orca with plugin support. The manifest asks for `>=1.4.248`; tested with Orca 1.4.324 and 1.4.326 on macOS.
+- Claude Code (tested with 2.1.340 and 2.1.358; turning off MCP servers only with 2.1.358). Only Claude is supported for now. Each agent has its own adapter in `src/worker.ts`, so others can be added.
 - Local workspaces only. SSH, WSL and remote runtimes are left unchanged. Windows is not supported (the code uses POSIX paths and quoting).
 
 ## Install
@@ -18,11 +18,13 @@ orca plugin install markrammercado/orca-agent-profiles
 
 The plugin runs code, so the first run stops with `approval_required` (exit code 3). It lists the access below and the exact command to re-run with `--approve <fingerprint>`. Check the list before you approve. There are no version tags yet, so Orca installs the default branch, pinned to its commit.
 
+**Enable only one copy at a time.** The plugin installed from Git and a copy loaded for development (`orca plugin dev watch`) count as two plugins to Orca, but both write the same `.claude/settings.local.json` files. `orca plugin list` shows which copies you have; turn one off with `orca plugin disable <plugin-key>`.
+
 ## Access it asks for, and why
 
 | Access | Why |
 | --- | --- |
-| `trusted-worker` (a Node.js process with your user's access) | It reads Claude's plugin folders, writes `.claude/settings.local.json` into mapped folders and `.git/info/exclude`, and runs `claude` and `orca bot list` locally. |
+| `trusted-worker` (a Node.js process with your user's access) | It reads Claude's plugin folders, `.mcp.json` files and the bot folders in `~/.orca/bots`, writes `.claude/settings.local.json` into mapped folders and `.git/info/exclude`, and runs `claude` and `orca bot list` locally. |
 | `settings:own` | Profiles and mappings are stored in the plugin's own settings. |
 | `workspace:read` | To list workspaces and find the folder of the focused one. |
 | Hook `agent.launch.before` | To add the profile to terminal launches the folder file does not cover. |
@@ -71,7 +73,7 @@ Everything is stored in the plugin's settings (Orca Settings → Plugins → Age
 
 ### MCP servers: what can be turned off
 
-Checked with Claude Code 2.1.358 and Orca's launch flags, by comparing the servers and tools Claude loads with and without the entry.
+Checked with Claude Code 2.1.358, started with the setting sources Orca uses, by comparing what Claude loads with and without the entry. `local` servers were checked in a separate test configuration. The plugin servers in the test were not signed in, so there the server was seen to go, but it had no tools to compare.
 
 | Server | Turned off by the profile |
 | --- | --- |
@@ -82,11 +84,11 @@ Checked with Claude Code 2.1.358 and Orca's launch flags, by comparing the serve
 | A bot's own tools (`orca bot tools add`) | No, on purpose (see below) |
 | Tools built into Claude Code or its host | No, they are not listed |
 
-**Bots.** Orca keeps a bot's own tools apart and passes them to Claude at launch, on top of everything the bot gets from your Claude setup. The profile turns off servers from your setup only. **The bot's own tools win**: if one has the same name as a server in the profile, the plugin leaves that name out of the bot's file. The plugin never changes Orca's bot configuration. After you add a tool with such a name to a bot, open the panel once so its file is updated.
+**Bots.** Orca keeps a bot's own tools apart and passes them to Claude at launch, on top of everything the bot gets from your Claude setup. The profile turns off servers from your setup only. **The bot's own tools win**: if one has the same name as a server in the profile, the plugin leaves that name out of the bot's file. The plugin never changes Orca's bot configuration. After you add a tool with such a name to a bot, open the panel once so its file is updated. This was checked with a stand-in tool, not with a real bot's.
 
 ### Example: a frontend worktree
 
-1. Create a profile "Frontend" and turn off the data-science and product-management plugins and any backend skills you do not want.
+1. Create a profile "Frontend" and turn off the data-science and product-management plugins and any backend skills and MCP servers you do not want.
 2. Focus your project's worktree and pick **Frontend** under **This workspace**.
 3. `<worktree>/.claude/settings.local.json` now holds those entries, and the line `.claude/settings.local.json` is in the repository's `.git/info/exclude`.
 4. The next Claude chat or terminal started in that worktree does not load them. Worktrees you create later in the same project get **Frontend** too.
@@ -103,7 +105,9 @@ Checked with Claude Code 2.1.358 and Orca's launch flags, by comparing the serve
   - A workspace that is a subfolder of a Git repository (Claude may look for `.claude/` at the repository root).
   - A worktree where `.claude/settings.local.json` is tracked in Git (the plugin would change a tracked file).
   - Skills from a bot's linked projects with a real linked project. The same mechanism was checked with a test `--add-dir` folder.
-  - Clicking in the panel is covered by the test kit, not by a recorded click in Orca.
+  - MCP servers in a chat that Orca itself started in a mapped worktree. Claude was started by hand there, with Orca's flags.
+  - MCP servers with a real bot that has its own tools, and servers set up in Orca itself.
+  - Clicks in the real panel, apart from the MCP server list, which has been used there. The test kit covers the rest.
 - `/skills` does not work inside Orca's chats. To see what a chat loaded, read the `skill_listing` entry in its Claude transcript.
 
 ## Development
