@@ -99,7 +99,7 @@ test('a real git worktree: the line lands in the main repo exclude and git statu
   }
 })
 
-test('worker writes bot and workspace files, skips the terminal flag there, maps new worktrees', async () => {
+test('worker writes bot and workspace files, skips the terminal flag there, gives new worktrees no profile', async () => {
   const dir = tmp()
   try {
     mkdirSync(`${dir}/bots/helper`, { recursive: true })
@@ -147,11 +147,11 @@ test('worker writes bot and workspace files, skips the terminal flag there, maps
     })
     const ev = { agent: 'claude', workspaceId: 'w1', workspaceKind: 'worktree' as const, terminalId: 't', command: 'claude', env: {} }
     assert.deepEqual(await worker.hooks.fire('agent.launch.before', ev), { kind: 'continue', event: ev })
-    assert.ok(worker.logs.some((l) => l.includes('comes from .claude/settings.local.json')))
+    assert.ok(worker.logs.some((l) => l.includes('comes from its profile file')))
 
     await worker.hooks.fire('workspace.create.after', { workspaceId: 'w2', kind: 'worktree', path: `${dir}/proj-wt`, branch: 'x' })
-    assert.equal(readJson(settingsFile(`${dir}/proj-wt`)).skillOverrides.dataviz, 'off')
-    assert.deepEqual(JSON.parse(String(worker.host.data().settings.workspaceProfiles)), { w1: 'Eng', w2: 'Eng' })
+    assert.equal(existsSync(settingsFile(`${dir}/proj-wt`)), false)
+    assert.deepEqual(JSON.parse(String(worker.host.data().settings.workspaceProfiles)), { w1: 'Eng' })
 
     // Unmapping the bot takes its file back.
     await worker.request('settings.write', { key: 'botProfiles', value: '{}' })
@@ -245,6 +245,72 @@ test('MCP scan: project servers are never started, hidden duplicates and local s
     writeFileSync(`${dir}/repo/.mcp.json`, '{oops')
     await probeMcpServers('/cfg', `${dir}/repo`, status)
     assert.ok(calls.length > 0 && calls.every((c) => !c.sources.includes('project')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a profile stays in its workspace: main checkout, worktree, shared folder', async () => {
+  const dir = tmp()
+  try {
+    const git = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd, stdio: 'pipe' })
+    const repo = `${dir}/repo`
+    mkdirSync(repo)
+    mkdirSync(`${dir}/plain`)
+    git(repo, 'init', '-q')
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'i')
+    const ws = (id: string, path: string) => ({ id, kind: 'worktree', name: id, path, branch: null, hostId: null })
+    const workspaces = [ws('main', repo), ws('one', `${dir}/plain`)]
+    // An older version left the profile in the main checkout's settings.local.json.
+    const old = applyFolder(repo, undefined, { profile: 'Eng', keys: { skillOverrides: { dataviz: 'off' } } }).record!
+    const worker = await mountWorker(main, {
+      hooks: ['agent.launch.before', 'workspace.create.after'],
+      host: mockHost({
+        capabilities: ['settings:own', 'workspace:read'],
+        settings: {
+          profiles: JSON.stringify({ Eng: { claude: { disableSkills: ['dataviz'] } } }),
+          workspaceProfiles: '{"main":"Eng","one":"Eng"}',
+          botProfiles: '{}',
+          managedFiles: JSON.stringify({ [repo]: old })
+        },
+        results: { 'workspace.list': { workspaces, truncated: false } }
+      })
+    })
+    const files = async () => Object.fromEntries((await worker.request('files')).map((f) => [f.folder, f.error ? 'error' : f.profile]))
+    assert.deepEqual(await files(), { [repo]: 'Eng', [`${dir}/plain`]: 'Eng' })
+    assert.equal(existsSync(settingsFile(repo)), false)
+    assert.equal(readJson(settingsFile(repo, true)).skillOverrides.dataviz, 'off')
+    assert.equal(String(git(repo, 'status', '--porcelain')), '')
+
+    // New workspaces: a worktree, and a second one on the plain folder.
+    git(repo, 'worktree', 'add', '-q', `${dir}/wt`)
+    workspaces.push(ws('wt', `${dir}/wt`), ws('two', `${dir}/plain`))
+    await worker.hooks.fire('workspace.create.after', { workspaceId: 'two', kind: 'worktree', path: `${dir}/plain`, branch: '' })
+    assert.equal(existsSync(settingsFile(`${dir}/plain`)), false)
+    assert.equal(existsSync(`${dir}/wt/.claude`), false)
+    assert.deepEqual(await files(), { [repo]: 'Eng', [`${dir}/plain`]: 'error' })
+    // The assigned one still gets the profile in terminals, the new one does not.
+    const command = async (workspaceId: string) => {
+      const d = await worker.hooks.fire('agent.launch.before', { agent: 'claude', workspaceId, workspaceKind: 'worktree', terminalId: 't', command: 'claude', env: {} })
+      return d.kind === 'continue' ? d.event.command : d.kind
+    }
+    assert.ok((await command('one')).includes('--settings'))
+    assert.equal(await command('two'), 'claude')
+    await worker.request('settings.write', { key: 'workspaceProfiles', value: '{"main":"Eng","one":"Eng","two":"Eng"}' })
+    assert.deepEqual(await files(), { [repo]: 'Eng', [`${dir}/plain`]: 'Eng' })
+
+    // The project gets its own settings.json: it is left alone, and the local file is used only when all worktrees agree.
+    writeFileSync(settingsFile(repo, true), '{"skillOverrides":{"dataviz":"off"}}')
+    git(repo, 'add', '-f', '.claude/settings.json')
+    assert.equal((await files())[repo], 'error')
+    await worker.request('settings.write', { key: 'workspaceProfiles', value: '{"main":"Eng","wt":"Eng"}' })
+    assert.deepEqual(await files(), { [repo]: 'Eng', [`${dir}/wt`]: 'Eng' })
+    assert.ok(existsSync(settingsFile(repo)))
+    await worker.request('settings.write', { key: 'workspaceProfiles', value: '{}' })
+    assert.deepEqual(await files(), {})
+    assert.equal(existsSync(settingsFile(repo)), false)
+    assert.equal(readFileSync(settingsFile(repo, true), 'utf8'), '{"skillOverrides":{"dataviz":"off"}}')
+    await worker.deactivate()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

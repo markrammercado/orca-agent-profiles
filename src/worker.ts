@@ -1,4 +1,4 @@
-// Applies agent profiles two ways: writes them into .claude/settings.local.json of mapped bot homes and
+// Applies agent profiles two ways: writes them into the .claude settings file of mapped bot homes and
 // workspaces (reaches native chats and bots, src/files.ts), and changes terminal launches in folders the file
 // does not cover (agent.launch.before). Answers the panel (src/panel.tsx) with plugins, skills, MCP servers,
 // workspaces and bots.
@@ -6,7 +6,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { readdirSync, readFileSync } from 'node:fs'
 import type { BotRow, FileStatus } from './protocol'
 import { botToolNames, claudeConfigDir, mergeInventory, orcaBotIds, probeClaude, probeMcpServers, scanPluginSources, type Inventory, type McpInventory } from './inventory'
-import { applyFolder, isDir, type Desired, type FileRecord } from './files'
+import { applyFolder, canUseProjectFile, isDir, isMainCheckout, sameRepo, type Desired, type FileRecord } from './files'
 
 type Rules = Record<string, unknown>
 type Launch = { command: string; env: Record<string, string> }
@@ -94,7 +94,7 @@ const isWslPath = (p: string) => /^(\\\\wsl\.localhost\\|\\\\wsl\$\\|\/\/wsl\.lo
 const isLocal = (w: { hostId: string | null; path: string }) => (w.hostId === null || w.hostId === 'local') && !isWslPath(w.path)
 
 const isObject = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v)
-type Ws = { id: string; path: string; hostId: string | null; projectId?: string | null }
+type Ws = { id: string; name: string; path: string; hostId: string | null }
 type Config = { profiles: Record<string, unknown>; workspaceProfiles: Record<string, unknown>; botProfiles: Record<string, unknown>; managedFiles: Record<string, FileRecord> }
 
 /** Settings the owner edits (panel or Settings); `managedFiles` is written by the worker only. */
@@ -126,20 +126,40 @@ export async function listBots(): Promise<BotRow[]> {
     .sort((a, b) => a.name.localeCompare(b.name) || a.folder.localeCompare(b.folder))
 }
 
-/** Folder -> the file entries its profile wants: mapped local workspaces, then bot homes (a bot mapping wins). */
-export function desiredFolders(cfg: Config, workspaces: Ws[]): Map<string, Desired> {
-  const out = new Map<string, Desired>()
-  const add = (folder: string, name: unknown) => {
+/** Folder -> the file entries its profile wants: mapped local workspaces, then bot homes (a bot mapping wins).
+ *  `shared`: folders left without a file, because it would also reach a workspace that does not have the profile. */
+export function desiredFolders(cfg: Config, workspaces: Ws[]): { desired: Map<string, Desired>; shared: Map<string, string> } {
+  const desired = new Map<string, Desired>()
+  const shared = new Map<string, string>()
+  const local = workspaces.filter(isLocal)
+  const nameOf = (ws: Ws) => cfg.workspaceProfiles[ws.id] ?? cfg.workspaceProfiles[ws.path]
+  const add = (folder: string, name: unknown, reached: Ws[] = [], project?: true) => {
     const profile = typeof name === 'string' ? cfg.profiles[name] : undefined
     if (!isObject(profile)) return // unknown profile: the panel shows it as missing; nothing is written
+    const other = reached.find((w) => nameOf(w) !== name)
+    if (other)
+      return void shared.set(
+        folder,
+        `"${name}" reaches only new terminals here, not chats: Claude would also apply it in the workspace "${other.name}", which does not have this profile. For chats, give both the same profile, or use a separate folder.`
+      )
     const keys: Desired['keys'] = {}
     for (const [agent, adapter] of Object.entries(adapters))
       if (adapter.files && isObject(profile[agent])) Object.assign(keys, adapter.files(profile[agent], folder))
-    out.set(folder, { profile: name as string, keys })
+    desired.set(folder, { profile: name as string, keys, ...(project ? { project } : {}) })
   }
-  for (const ws of workspaces) if (isLocal(ws)) add(ws.path, cfg.workspaceProfiles[ws.id] ?? cfg.workspaceProfiles[ws.path])
-  for (const [folder, name] of Object.entries(cfg.botProfiles)) if (folder.startsWith('/')) add(folder.replace(/\/+$/, ''), name)
-  return out
+  for (const ws of local) {
+    if (typeof nameOf(ws) !== 'string') continue
+    const main = isMainCheckout(ws.path)
+    const project = main && canUseProjectFile(ws.path, cfg.managedFiles[ws.path]) ? true : undefined
+    add(ws.path, nameOf(ws), local.filter((w) => w.path === ws.path || (main && !project && sameRepo(w.path, ws.path))), project)
+  }
+  for (const [path, name] of Object.entries(cfg.botProfiles)) {
+    if (!path.startsWith('/')) continue
+    const folder = path.replace(/\/+$/, '')
+    add(folder, name)
+    if (desired.has(folder)) shared.delete(folder)
+  }
+  return { desired, shared }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -163,7 +183,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  // Profile files: one sync at a time, after start, settings changes and new worktrees.
+  // Profile files: one sync at a time, after start, settings changes and new workspaces.
   let fileErrors = new Map<string, string>()
   const status = (managed: Config['managedFiles']): FileStatus[] =>
     [...new Set([...Object.keys(managed), ...fileErrors.keys()])].sort().map((folder) => ({
@@ -181,9 +201,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       return
     }
     const { workspaces, truncated } = await orca.host.call('workspace.list')
-    const desired = desiredFolders(cfg, workspaces)
+    const { desired, shared } = desiredFolders(cfg, workspaces)
     const next: Config['managedFiles'] = {}
-    const errors = new Map<string, string>()
+    const errors = new Map(shared)
     for (const folder of new Set([...Object.keys(cfg.managedFiles), ...desired.keys()])) {
       // A cut-off workspace list cannot tell a removed mapping from an unlisted one: take nothing back then.
       if (truncated && !desired.has(folder)) {
@@ -211,29 +231,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return status(parseJson(await orca.settings.get('managedFiles')) as Config['managedFiles'])
   })
 
-  // A new worktree of a project gets the profile its other mapped workspaces share (mapped by id, so it shows in the panel).
-  orca.hooks.on('workspace.create.after', async (event) => {
-    if (event.kind !== 'worktree') return
-    const { workspaces } = await orca.host.call('workspace.list')
-    const ws = workspaces.find((w) => w.id === event.workspaceId) ?? workspaces.find((w) => w.path === event.path)
-    if (!ws || !ws.projectId || !isLocal(ws)) return void orca.log(`new worktree ${event.path}: not listed yet or not local, no profile`)
-    let mapping: Record<string, unknown>
-    try {
-      mapping = parseJson(await orca.settings.get('workspaceProfiles'))
-    } catch {
-      return void orca.log('workspaceProfiles is not valid JSON, new worktree left alone')
-    }
-    if (typeof (mapping[ws.id] ?? mapping[ws.path]) !== 'string') {
-      const names = new Set(
-        workspaces.filter((w) => w.projectId === ws.projectId && w.id !== ws.id).map((w) => mapping[w.id] ?? mapping[w.path]).filter((n) => typeof n === 'string')
-      )
-      if (names.size !== 1) return void (names.size > 1 && orca.log(`new worktree ${ws.path}: its project's workspaces use different profiles, none picked`))
-      const [name] = names as Set<string>
-      await orca.settings.set('workspaceProfiles', JSON.stringify({ ...mapping, [ws.id]: name }, null, 2))
-      orca.log(`new worktree ${ws.path} gets profile "${name}" from its project`)
-    }
-    await sync('new worktree')
-  })
+  // A new workspace gets no profile, but it can share a folder or repository with one that has: take that file back.
+  orca.hooks.on('workspace.create.after', () => sync('new workspace'))
 
   orca.panels.handle('workspaces', async () => {
     const [{ workspaces }, ctx] = await Promise.all([orca.host.call('workspace.list'), orca.host.call('workspace.readContext')])
@@ -316,7 +315,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       await syncing
       const rec = (parseJson(await orca.settings.get('managedFiles')) as Config['managedFiles'])[ws.path]
       if (rec?.profile === name && !fileErrors.has(ws.path)) {
-        orca.log(`profile "${name}" for ${event.agent} in ${ws.path} comes from .claude/settings.local.json, launch unchanged`)
+        orca.log(`profile "${name}" for ${event.agent} in ${ws.path} comes from its profile file, launch unchanged`)
         return undefined
       }
     }

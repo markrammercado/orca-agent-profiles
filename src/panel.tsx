@@ -173,6 +173,7 @@ function currentWorkspace(names: string[]) {
   const m = read(mapping) ?? {}
   const key = mappedKey(m, ws)
   const profile = key ? m[key] : undefined
+  const problem = profile && read(files).find((f) => f.folder === ws.path)?.error
   return (
     <Card title="This workspace" description={ws.path}>
       <Row gap="sm" align="center">
@@ -185,6 +186,7 @@ function currentWorkspace(names: string[]) {
         options={[{ value: NONE, label: 'No profile' }, ...names.map((n) => ({ value: n, label: n }))]}
         onChange={(v) => assign(ws, v)}
       />
+      {problem ? <Callout tone="warning">{problem}</Callout> : null}
     </Card>
   )
 }
@@ -470,7 +472,7 @@ function folderLabel(folder: string): string {
 function filesCard() {
   const status = read(files)
   return (
-    <Card title="Profile files" description="Folders whose .claude/settings.local.json holds a profile. Only the plugin's own entries are changed.">
+    <Card title="Profile files" description="Folders whose .claude settings file holds a profile. Only the plugin's own entries are changed.">
       {status.length === 0 ? <Text muted>None written.</Text> : null}
       {status.map((f) =>
         f.error ? (
@@ -510,7 +512,7 @@ export default function Panel() {
       {filesCard()}
       {profilesCard(names)}
       <Text muted size="xs">
-        Profiles reach every Claude launch in a mapped bot home or local workspace (bots, native chats, terminals) through its .claude/settings.local.json, from the next start or resume. Terminal launches the file does not cover get the profile as a --settings flag.
+        Profiles reach every Claude launch in a mapped bot home or local workspace (bots, native chats, terminals) through its .claude settings file, from the next start or resume. Terminal launches the file does not cover get the profile as a --settings flag.
       </Text>
     </Stack>
   )

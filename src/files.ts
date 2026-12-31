@@ -1,17 +1,21 @@
-// The "profile files" route: merges a profile's Claude keys into <folder>/.claude/settings.local.json.
+// The "profile files" route: merges a profile's Claude keys into <folder>/.claude/settings.local.json, or into
+// settings.json for a repository's main checkout, whose settings.local.json Claude also applies in every worktree.
 // Claude reads that file for every launch in the folder (bot chats, native chats, resumes, terminals),
 // which the agent.launch.before hook cannot reach. Only entries this plugin wrote are ever removed.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 
 /** Keys and entries the plugin wrote into one folder's file; `prev` keeps a value it replaced. `list`: the key
  *  holds an array and `own` are the JSON texts of the items the plugin added. */
 export type Owned = { own: string[]; prev: Record<string, unknown>; createdKey: boolean; list?: true }
-export type FileRecord = { profile: string; createdFile: boolean; keys: Record<string, Owned> }
+/** `project`: the entries are in .claude/settings.json, not in settings.local.json. */
+export type FileRecord = { profile: string; createdFile: boolean; keys: Record<string, Owned>; project?: true }
 /** What a profile wants in a folder's file: top-level key -> entries (for Claude: enabledPlugins, skillOverrides)
  *  or, for a key that holds an array, its items (deniedMcpServers). */
-export type Desired = { profile: string; keys: Record<string, Record<string, unknown> | unknown[]> }
+export type Desired = { profile: string; keys: Record<string, Record<string, unknown> | unknown[]>; project?: true }
 
-export const settingsFile = (folder: string) => `${folder}/.claude/settings.local.json`
+const relativeFile = (project?: true) => `.claude/settings${project ? '' : '.local'}.json`
+export const settingsFile = (folder: string, project?: true) => `${folder}/${relativeFile(project)}`
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 
 /**
@@ -19,7 +23,15 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
  * Returns the new record (undefined when nothing is owned) or an error; on error the file is untouched.
  */
 export function applyFolder(folder: string, record: FileRecord | undefined, desired: Desired | undefined): { record?: FileRecord; error?: string } {
-  const path = settingsFile(folder)
+  // The repository now has its own settings.json (Git replaced the ignored one): nothing in it is the plugin's.
+  if (record?.project && isTracked(folder)) record = undefined
+  if (record && desired && record.project !== desired.project) {
+    const back = applyFolder(folder, record, undefined)
+    if (back.error) return back
+    record = undefined
+  }
+  const project = (desired ?? record)?.project
+  const path = settingsFile(folder, project)
   if (desired && !isDir(folder)) return { record, error: `folder does not exist: ${folder}` }
   const existed = existsSync(path)
   if (!existed && !desired) return {} // nothing to take back (the owner deleted the file or the folder)
@@ -65,7 +77,7 @@ export function applyFolder(folder: string, record: FileRecord | undefined, desi
   // 2. Write what the profile wants now, remembering what each entry replaced.
   let next: FileRecord | undefined
   if (desired) {
-    next = { profile: desired.profile, createdFile: !existed || !!record?.createdFile, keys: {} }
+    next = { profile: desired.profile, createdFile: !existed || !!record?.createdFile, keys: {}, ...(project ? { project } : {}) }
     for (const [key, want] of Object.entries(desired.keys)) {
       if (Array.isArray(want)) {
         const items = (obj[key] as unknown[]) ?? []
@@ -99,7 +111,7 @@ export function applyFolder(folder: string, record: FileRecord | undefined, desi
       writeFileSync(`${path}.agent-profiles.tmp`, text)
       renameSync(`${path}.agent-profiles.tmp`, path)
     }
-    if (desired) excludeFromGit(folder)
+    if (desired) excludeFromGit(folder, relativeFile(project))
   } catch (err) {
     return { record, error: `could not write ${path}: ${err instanceof Error ? err.message : String(err)}` }
   }
@@ -114,6 +126,30 @@ export function isDir(p: string): boolean {
   }
 }
 
+/** Whether Git tracks the folder's settings.json; null when Git could not say. */
+function isTracked(folder: string): boolean | null {
+  try {
+    return !!String(execFileSync('git', ['-C', folder, 'ls-files', '--', relativeFile(true)], { stdio: ['ignore', 'pipe', 'ignore'] })).trim()
+  } catch {
+    return null
+  }
+}
+
+/** Claude applies a main checkout's settings.local.json in all its worktrees, but settings.json only in the folder itself. */
+export const isMainCheckout = (folder: string) => isDir(`${folder}/.git`)
+/** Whether two folders belong to one repository; Git writes resolved paths into a worktree, so symlinks are resolved here too. */
+export function sameRepo(a: string, b: string): boolean {
+  try {
+    const [x, y] = [gitCommonDir(a), gitCommonDir(b)]
+    return !!x && !!y && realpathSync(x) === realpathSync(y)
+  } catch {
+    return false
+  }
+}
+/** Whether settings.json can hold a profile: only a file the plugin makes, never one the project or owner has. */
+export const canUseProjectFile = (folder: string, record?: FileRecord) =>
+  isTracked(folder) === false && (!existsSync(settingsFile(folder, true)) || !!(record?.project && record.createdFile))
+
 /** The repository's shared git dir for a checkout or worktree folder, or null when it is not one. */
 export function gitCommonDir(folder: string): string | null {
   const dotGit = `${folder}/.git`
@@ -127,14 +163,13 @@ export function gitCommonDir(folder: string): string | null {
 }
 const abs = (base: string, p: string) => (p.startsWith('/') ? p : `${base}/${p}`)
 
-const EXCLUDE_LINE = '.claude/settings.local.json'
 /** Keeps the file out of `git status`; .git/info/exclude is local to the clone and never committed. */
-export function excludeFromGit(folder: string): void {
+export function excludeFromGit(folder: string, line: string): void {
   const common = gitCommonDir(folder)
   if (!common) return
   const exclude = `${common}/info/exclude`
   const current = existsSync(exclude) ? readFileSync(exclude, 'utf8') : ''
-  if (current.split('\n').some((l) => l.trim() === EXCLUDE_LINE || l.trim() === `/${EXCLUDE_LINE}`)) return
+  if (current.split('\n').some((l) => l.trim() === line || l.trim() === `/${line}`)) return
   mkdirSync(`${common}/info`, { recursive: true })
-  appendFileSync(exclude, `${current && !current.endsWith('\n') ? '\n' : ''}# added by the Agent Profiles Orca plugin\n${EXCLUDE_LINE}\n`)
+  appendFileSync(exclude, `${current && !current.endsWith('\n') ? '\n' : ''}# added by the Agent Profiles Orca plugin\n${line}\n`)
 }

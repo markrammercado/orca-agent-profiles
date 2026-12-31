@@ -7,6 +7,7 @@ declare module 'node:fs' {
   export function writeFileSync(path: string, data: string): void
   export function appendFileSync(path: string, data: string): void
   export function renameSync(from: string, to: string): void
+  export function realpathSync(path: string): string
   export function unlinkSync(path: string): void
   export function mkdirSync(path: string, opts?: { recursive?: boolean }): void
   export function mkdtempSync(prefix: string): string

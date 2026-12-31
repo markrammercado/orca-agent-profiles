@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "agent-profiles",
   "name": "Agent Profiles",
-  "version": "0.4.0",
-  "description": "Agent profiles for Claude Code in Orca: pick which Claude plugins, skills and MCP servers to turn off, and give a profile to a workspace or a bot. It reaches bots, native chats and terminals by writing the profile into the folder's .claude/settings.local.json.",
+  "version": "0.5.0",
+  "description": "Agent profiles for Claude Code in Orca: pick which Claude plugins, skills and MCP servers to turn off, and give a profile to a workspace or a bot. It reaches bots, native chats and terminals by writing the profile into the folder's .claude settings file.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -39,7 +39,7 @@
       {
         "key": "workspaceProfiles",
         "title": "Workspace -> profile (JSON)",
-        "description": "Object of workspace id or absolute workspace path -> profile name. Written into the workspace's .claude/settings.local.json (all Claude launches there) and applied to terminal launches the file does not cover. New worktrees of a project whose workspaces share one profile get it too.",
+        "description": "Object of workspace id or absolute workspace path -> profile name. Written into the workspace's .claude settings file (all Claude launches there) and applied to terminal launches the file does not cover. New workspaces get no profile.",
         "type": "string",
         "multiline": true,
         "default": "{}"
